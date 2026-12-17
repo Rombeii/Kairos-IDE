@@ -24,7 +24,7 @@ export interface UndeliveredRow {
   state: "expired" | "failed" | "claimed";
   outcome_detail: string | null;
 }
-/** A sender that can be told in its own session. */
+/** A sender with a live session that takes typed lines: never a shell (provider generic), which would run the line as a command. */
 export interface UndeliveredSender { agent_id: string; provider: string; session_id: string; runtime_epoch: number; asking: boolean }
 export interface Undelivered { rows: UndeliveredRow[]; senders: UndeliveredSender[] }
 
@@ -43,6 +43,7 @@ function undelivered(db: DomainQueryDb, raw: unknown): Undelivered {
     const live = id === null ? null : liveSession(db, id);
     if (id === null || live === null) continue;
     const { provider } = db.get("SELECT provider FROM agents WHERE id = ?", id) as { provider: string };
+    if (provider === "generic") continue;
     const asking = db.get("SELECT 1 FROM attention WHERE session_id = ? AND kind = 'waiting_input' AND reason = 'question' AND resolved_at IS NULL", live.id) !== undefined;
     senders.push({ agent_id: id, provider, session_id: live.id, runtime_epoch: live.epoch, asking });
   }

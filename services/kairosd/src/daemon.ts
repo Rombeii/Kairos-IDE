@@ -3133,6 +3133,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       const store = opened;
       undelivered = new UndeliveredTeller({
         owed: () => store.query("schedule.undelivered", { now: Date.now() }),
+        unseen: async (agentId) => (await agentHooksOff(agentId))?.messages === "none",
         live: (agentId) => store.query("schedule.live_session", { agent_id: agentId }),
         type: (s, text, authorize, starting) => {
           const key = { session_id: s.session_id, runtime_epoch: s.runtime_epoch };

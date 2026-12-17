@@ -23,12 +23,13 @@ const timeout = { timeout: 60_000 };
 
 async function boot(t, { deliver = async () => ({ outcome: "not_sent", reason: "the agent was not ready for input." }) } = {}) {
   const store = await openIdentityStore({ modules: [SCHEDULE_HANDLER_MODULE] });
-  const f = { store, clock: T0, deliver, typed: [], busy: new Set(), write: null };
+  const f = { store, clock: T0, deliver, typed: [], busy: new Set(), unseen: new Set(), write: null };
   const makeService = () => createScheduleService({ storage: store.storage, now: () => f.clock, timers: false, createSession: async () => ({}), deliver: (r) => f.deliver(r) });
   f.service = makeService();
   f.restart = async () => { await f.service.close(); f.service = makeService(); await f.service.start(); await f.service.idle(); f.teller = makeTeller(); };
   const makeTeller = () => new UndeliveredTeller({
     owed: () => store.query("schedule.undelivered", { now: f.clock }),
+    unseen: async (agent_id) => f.unseen.has(agent_id),
     live: (agent_id) => store.query("schedule.live_session", { agent_id }),
     type: async (sender, text, authorize, starting) => {
       if (f.busy.has(sender.agent_id)) return { outcome: "not_sent", reason: "busy" };
@@ -46,8 +47,8 @@ async function boot(t, { deliver = async () => ({ outcome: "not_sent", reason: "
   f.teller = makeTeller();
   t.after(async () => { f.teller.stop(); await f.service.close(); await store.close(); });
   ({ tasks: [f.task, f.otherTask] } = await seed(store, { tasks: 2 }));
-  f.agent = async (title, task = f.task) => {
-    const session = await store.run("session.create", { task_id: task.task_id, agent_id: null, provider: "claude", title });
+  f.agent = async (title, task = f.task, provider = "claude") => {
+    const session = await store.run("session.create", { task_id: task.task_id, agent_id: null, provider, title });
     await toRunning(store, session);
     return { id: session.agent_id, session, task };
   };
@@ -174,6 +175,36 @@ test("a person, a gone sender, and a sender on another Mac are told in the app: 
   assert.match(notice.body, /^Message to "Receiver" /);
   await f.teller.sweep();
   assert.equal((await f.notices()).length, 2, "each message is told once");
+});
+
+test("a live sender that cannot take a line is told in the app: a shell, even one that waits for input, and an agent without Kairos's hooks", timeout, async (t) => {
+  const f = await boot(t);
+  const [shell, hookless, receiver] = [await f.agent("Shell", f.task, "generic"), await f.agent("Hookless"), await f.agent("Receiver")];
+  f.unseen.add(hookless.id);
+  await f.store.sql("UPDATE sessions SET state = 'waiting_input' WHERE agent_id = ?", shell.id);
+  await f.send(shell, receiver);
+  await f.send(hookless, receiver);
+  await f.expire();
+  await f.teller.sweep();
+  assert.deepEqual(f.typed, [], "nothing is ever typed into a shell");
+  const notices = await f.notices();
+  assert.equal(notices.length, 1);
+  assert.deepEqual(JSON.parse(notices[0].notice_json).body.split("\n").map((l) => l.replace(/ \(.*/, "")).sort(), ['Message from "Hookless" to "Receiver"', 'Message from "Shell" to "Receiver"']);
+  assert.ok((await f.rows()).every((r) => r.sender_told_at !== null));
+});
+
+test("after a start, a sender that may still be resumed gets two minutes before the app is told instead", timeout, async (t) => {
+  const f = await boot(t);
+  const [gone, receiver] = [await f.agent("Gone"), await f.agent("Receiver")];
+  await f.send(gone, receiver);
+  await trigger(f.store, gone.session, { kind: "exit", reason: "exited" });
+  await f.expire();
+  f.teller.start();
+  await f.teller.sweep();
+  assert.equal((await f.notices()).length, 0);
+  f.clock += 2 * MIN;
+  await f.teller.sweep();
+  assert.deepEqual([(await f.notices()).length, f.typed.length], [1, 0]);
 });
 
 test("what is not reported: delivered and cancelled messages; a paired device cannot name a sender", timeout, async (t) => {
