@@ -23,13 +23,13 @@ const timeout = { timeout: 60_000 };
 
 async function boot(t, { deliver = async () => ({ outcome: "not_sent", reason: "the agent was not ready for input." }) } = {}) {
   const store = await openIdentityStore({ modules: [SCHEDULE_HANDLER_MODULE] });
-  const f = { store, clock: T0, deliver, typed: [], busy: new Set(), unseen: new Set(), write: null };
+  const f = { store, clock: T0, deliver, typed: [], busy: new Set(), unseen: new Set(), unreadable: new Set(), write: null };
   const makeService = () => createScheduleService({ storage: store.storage, now: () => f.clock, timers: false, createSession: async () => ({}), deliver: (r) => f.deliver(r) });
   f.service = makeService();
   f.restart = async () => { await f.service.close(); f.service = makeService(); await f.service.start(); await f.service.idle(); f.teller = makeTeller(); };
   const makeTeller = () => new UndeliveredTeller({
     owed: () => store.query("schedule.undelivered", { now: f.clock }),
-    unseen: async (agent_id) => f.unseen.has(agent_id),
+    unseen: async (agent_id) => { if (f.unreadable.has(agent_id)) throw new Error("bad launch record"); return f.unseen.has(agent_id); },
     live: (agent_id) => store.query("schedule.live_session", { agent_id }),
     type: async (sender, text, authorize, starting) => {
       if (f.busy.has(sender.agent_id)) return { outcome: "not_sent", reason: "busy" };
@@ -191,6 +191,17 @@ test("a live sender that cannot take a line is told in the app: a shell, even on
   assert.equal(notices.length, 1);
   assert.deepEqual(JSON.parse(notices[0].notice_json).body.split("\n").map((l) => l.replace(/ \(.*/, "")).sort(), ['Message from "Hookless" to "Receiver"', 'Message from "Shell" to "Receiver"']);
   assert.ok((await f.rows()).every((r) => r.sender_told_at !== null));
+});
+
+test("a hooks check that fails for one sender stops nobody's line, and that sender gets one too", timeout, async (t) => {
+  const f = await boot(t);
+  const [odd, fine, receiver] = [await f.agent("Odd"), await f.agent("Fine"), await f.agent("Receiver")];
+  f.unreadable.add(odd.id);
+  for (const from of [odd, fine, null]) await f.send(from, receiver);
+  await f.expire();
+  await f.teller.sweep();
+  assert.deepEqual(f.typed.map(([id]) => id).sort(), [odd.id, fine.id].sort());
+  assert.equal((await f.notices()).length, 1, "the person's message shows in the app");
 });
 
 test("after a start, a sender that may still be resumed gets two minutes before the app is told instead", timeout, async (t) => {

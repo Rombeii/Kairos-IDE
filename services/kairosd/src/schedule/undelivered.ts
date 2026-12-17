@@ -128,7 +128,8 @@ export class UndeliveredTeller {
     if (this.#stopped) return;
     const { rows, senders: running } = await this.#ports.owed();
     const now = this.#ports.now();
-    const unseen = await Promise.all(running.map((s) => this.#ports.unseen(s.agent_id)));
+    // A check that fails counts as seen, as in agent.get (ksp/identity.ts), and never stops the pass for the others.
+    const unseen = await Promise.all(running.map((s) => this.#ports.unseen(s.agent_id).catch(() => false)));
     const senders = running.filter((_, i) => unseen[i] !== true);
     for (const [id, at] of this.#last) if (now - at >= this.#gapMs) this.#last.delete(id);
     const live = new Set(senders.map((s) => s.agent_id));
